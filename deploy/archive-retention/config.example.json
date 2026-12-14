@@ -12,5 +12,6 @@
   "target_free_bytes": 4294967296,
   "protect_days": 7,
   "batch_size": 25,
+  "gc_batch_size": 32,
   "max_batches": 200
 }

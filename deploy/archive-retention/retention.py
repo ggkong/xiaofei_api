@@ -20,12 +20,13 @@ GC_LOCK = 24925001  # The same exclusive/shared lock used by capture and transfe
 
 
 def validate(config):
+    config.setdefault("gc_batch_size", 32)
     required = {
         "enabled": bool, "container": str, "database": str, "user": str,
         "data_path": str, "state_path": str, "lock_path": str,
         "trigger_bytes": int, "target_bytes": int, "low_free_bytes": int,
         "target_free_bytes": int, "protect_days": int, "batch_size": int,
-        "max_batches": int,
+        "max_batches": int, "gc_batch_size": int,
     }
     for key, kind in required.items():
         if type(config.get(key)) is not kind:
@@ -39,7 +40,7 @@ def validate(config):
         raise ValueError("Invalid free-space reserve")
     if not 1 <= config["protect_days"] <= 3650:
         raise ValueError("Protect at least the most recent day")
-    if not 1 <= config["batch_size"] <= 500 or not 1 <= config["max_batches"] <= 200:
+    if not 1 <= config["batch_size"] <= 500 or not 1 <= config["gc_batch_size"] <= 500 or not 1 <= config["max_batches"] <= 200:
         raise ValueError("Cleanup must use bounded batches")
     for key in ["data_path", "state_path", "lock_path"]:
         if not Path(config[key]).is_absolute():
@@ -90,15 +91,15 @@ COMMIT;
 
     def delete_oldest(self):
         c = self.config
-        # Later SQL commands see the deleted rows, unlike a sibling CTE using
-        # the same snapshot. Shared blocks survive while ANY retained row uses
-        # them. Future last_checked_at values reserve in-flight local transfers.
+        # Deleting one record may release thousands of block references. Queue
+        # their hashes atomically; process them in independent small GC batches.
+        # Capture/transfer may keep using shared locks during this transaction.
         return self.execute(f"""
 BEGIN;
 SET LOCAL lock_timeout='250ms';
 SET LOCAL statement_timeout='1s';
 SET LOCAL transaction_timeout='1500ms';
-SELECT pg_advisory_xact_lock({GC_LOCK});
+SELECT pg_advisory_xact_lock_shared({GC_LOCK});
 CREATE TEMP TABLE capacity_rows ON COMMIT DROP AS
  SELECT c.id,c.created_at,
   CASE WHEN c.storage_version=1 THEN c.request_body->'_refs' ELSE '[]'::jsonb END AS req,
@@ -114,17 +115,58 @@ CREATE TEMP TABLE capacity_refs ON COMMIT DROP AS
  SELECT DISTINCT jsonb_array_elements_text(
   CASE WHEN jsonb_typeof(refs)='array' THEN refs ELSE '[]'::jsonb END) AS hash
  FROM (SELECT req AS refs FROM capacity_rows UNION ALL SELECT resp FROM capacity_rows) r;
+INSERT INTO conversation_archive_capacity_gc(hash) SELECT hash FROM capacity_refs
+ ON CONFLICT(hash) DO NOTHING;
 DELETE FROM conversation_archives c USING capacity_rows old WHERE c.id=old.id;
+SELECT json_build_object('deleted_records',(SELECT count(*) FROM capacity_rows),
+ 'oldest_deleted',(SELECT min(created_at) FROM capacity_rows),
+ 'newest_deleted',(SELECT max(created_at) FROM capacity_rows),
+ 'queued_blocks',(SELECT count(*) FROM capacity_refs),'deleted_blocks',0);
+COMMIT;
+""")
+
+    def ensure_queue(self):
+        self.execute("""
+SET lock_timeout='250ms';
+CREATE TABLE IF NOT EXISTS conversation_archive_capacity_gc (
+ hash VARCHAR(64) PRIMARY KEY, queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+CREATE INDEX IF NOT EXISTS idx_archive_capacity_gc_queue
+ ON conversation_archive_capacity_gc(queued_at,hash);
+""")
+
+    def queue_status(self):
+        return self.execute("""
+SELECT json_build_object('pending',count(*),'ready',
+ count(*) FILTER(WHERE b.hash IS NULL OR b.last_checked_at<=NOW()))
+ FROM conversation_archive_capacity_gc q
+ LEFT JOIN conversation_archive_blocks b ON b.hash=q.hash;
+""")
+
+    def collect_blocks(self):
+        c = self.config
+        # The exclusive lock serializes rechecking/dequeuing with every capture,
+        # transfer and record deletion. Referenced blocks can leave the queue:
+        # deleting their last remaining record will enqueue them again.
+        return self.execute(f"""
+BEGIN;
+SET LOCAL lock_timeout='250ms';
+SET LOCAL statement_timeout='1s';
+SET LOCAL transaction_timeout='1500ms';
+SELECT pg_advisory_xact_lock({GC_LOCK});
+CREATE TEMP TABLE capacity_gc_batch ON COMMIT DROP AS
+ SELECT q.hash FROM conversation_archive_capacity_gc q
+ LEFT JOIN conversation_archive_blocks b ON b.hash=q.hash
+ WHERE b.hash IS NULL OR b.last_checked_at<=NOW()
+ ORDER BY q.queued_at,q.hash LIMIT {c['gc_batch_size']} FOR UPDATE OF q;
 WITH removed AS (
- DELETE FROM conversation_archive_blocks b USING capacity_refs refs
+ DELETE FROM conversation_archive_blocks b USING capacity_gc_batch refs
  WHERE b.hash=refs.hash AND b.last_checked_at<=NOW()
  AND NOT EXISTS(SELECT 1 FROM conversation_archives c WHERE c.storage_version=1
    AND (c.request_body->'_refs' ? b.hash OR c.response_body->'_refs' ? b.hash))
  RETURNING b.hash)
-SELECT json_build_object('deleted_records',(SELECT count(*) FROM capacity_rows),
- 'oldest_deleted',(SELECT min(created_at) FROM capacity_rows),
- 'newest_deleted',(SELECT max(created_at) FROM capacity_rows),
- 'deleted_blocks',(SELECT count(*) FROM removed));
+SELECT json_build_object('deleted_records',0,'deleted_blocks',(SELECT count(*) FROM removed),
+ 'processed_blocks',(SELECT count(*) FROM capacity_gc_batch));
+DELETE FROM conversation_archive_capacity_gc q USING capacity_gc_batch refs WHERE q.hash=refs.hash;
 COMMIT;
 """)
 
@@ -175,21 +217,31 @@ def run_cleanup(config, database, dry_run=False, measure_free=free_bytes):
               "free_before": free_before, "deleted_records": 0, "deleted_blocks": 0,
               "batches": [], "protected_recent_days": config["protect_days"]}
     after = before
-    if not dry_run and should_start(config, before, free_before):
+    if not dry_run and config["enabled"]:
+        database.ensure_queue()
+        deleting = should_start(config, before, free_before)
         # Do not generate DELETE/WAL work while the filesystem is critically full.
-        if free_before < 512 * 1024 ** 2:
+        if (deleting or database.queue_status()["ready"]) and free_before < 512 * 1024 ** 2:
             raise RuntimeError("Free at least 512 MiB of build cache before archive cleanup")
         try:
             for attempt in range(config["max_batches"]):
+                queue = database.queue_status()
+                collecting = queue["ready"] > 0
+                if not collecting and not deleting:
+                    break
                 try:
-                    batch = database.delete_oldest()
+                    batch = database.collect_blocks() if collecting else database.delete_oldest()
                 except RuntimeError as error:
                     # Slow/cold indexes must not hold capture's GC lock for
                     # longer than its two-second save deadline. Retry a smaller
                     # batch after the whole timed-out transaction rolled back.
-                    if "database busy" not in str(error) or database.config["batch_size"] <= 1:
+                    if "database busy" not in str(error):
                         raise
-                    database.config = {**database.config, "batch_size": max(1, database.config["batch_size"]//2)}
+                    key = "gc_batch_size" if collecting else "batch_size"
+                    if database.config[key] <= 1:
+                        result["deferred"] = "Database busy; retry on the next timer run"
+                        break
+                    database.config = {**database.config, key: max(1, database.config[key]//2)}
                     time.sleep(0.2)
                     continue
                 result["batches"].append(batch)
@@ -197,22 +249,23 @@ def run_cleanup(config, database, dry_run=False, measure_free=free_bytes):
                 result["deleted_blocks"] += batch["deleted_blocks"]
                 # Persist committed progress even if a later batch is deferred.
                 save_state(config["state_path"], {**result, "in_progress": True})
-                if batch["deleted_records"] == 0:
-                    break
+                if not collecting and batch["deleted_records"] == 0:
+                    deleting = False
                 # The full stored-size scan is relatively expensive. Refresh
                 # it every ten small transactions, and always once at the end.
                 if attempt % 10 == 0 or len(result["batches"]) == 1:
                     after = database.snapshot()
                     if reached_target(config, after, measure_free(config["data_path"])):
-                        break
+                        deleting = False
                 if measure_free(config["data_path"]) < 768 * 1024 ** 2:
                     break
                 if time.monotonic()-started > 600:
                     break
         finally:
-            if result["deleted_records"]:
+            if result["deleted_records"] or result["deleted_blocks"]:
                 database.vacuum()
         after = database.snapshot()
+        result["garbage_queue"] = database.queue_status()
     free_after = measure_free(config["data_path"])
     result.update({"after": after, "free_after": free_after,
                    "low_filesystem_space": free_after < config["low_free_bytes"],
