@@ -61,7 +61,7 @@ class Database:
         )
         if result.returncode:
             # Errors may contain database values. Persist only the failure class.
-            if "lock timeout" in result.stderr or "statement timeout" in result.stderr:
+            if any(term in result.stderr for term in ["lock timeout", "statement timeout", "transaction timeout"]):
                 raise RuntimeError("Archive maintenance deferred: database busy")
             raise RuntimeError("Archive capacity SQL failed; no further batches run")
         rows = [line for line in result.stdout.splitlines() if line.startswith("{")]
@@ -95,8 +95,9 @@ COMMIT;
         # them. Future last_checked_at values reserve in-flight local transfers.
         return self.execute(f"""
 BEGIN;
-SET LOCAL lock_timeout='1s';
-SET LOCAL statement_timeout='30s';
+SET LOCAL lock_timeout='250ms';
+SET LOCAL statement_timeout='1s';
+SET LOCAL transaction_timeout='1500ms';
 SELECT pg_advisory_xact_lock({GC_LOCK});
 CREATE TEMP TABLE capacity_rows ON COMMIT DROP AS
  SELECT c.id,c.created_at,
@@ -132,8 +133,8 @@ COMMIT;
         self.execute("""
 SET lock_timeout='1s';
 SET statement_timeout='180s';
-VACUUM (ANALYZE, TRUNCATE FALSE) conversation_archives;
-VACUUM (ANALYZE, TRUNCATE FALSE) conversation_archive_blocks;
+VACUUM (ANALYZE, TRUNCATE FALSE) conversation_archives (id,created_at,storage_version,local_archive_device);
+VACUUM (ANALYZE, TRUNCATE FALSE) conversation_archive_blocks (hash,last_checked_at);
 """, timeout=390)
 
 
@@ -179,8 +180,18 @@ def run_cleanup(config, database, dry_run=False, measure_free=free_bytes):
         if free_before < 512 * 1024 ** 2:
             raise RuntimeError("Free at least 512 MiB of build cache before archive cleanup")
         try:
-            for _ in range(config["max_batches"]):
-                batch = database.delete_oldest()
+            for attempt in range(config["max_batches"]):
+                try:
+                    batch = database.delete_oldest()
+                except RuntimeError as error:
+                    # Slow/cold indexes must not hold capture's GC lock for
+                    # longer than its two-second save deadline. Retry a smaller
+                    # batch after the whole timed-out transaction rolled back.
+                    if "database busy" not in str(error) or database.config["batch_size"] <= 1:
+                        raise
+                    database.config = {**database.config, "batch_size": max(1, database.config["batch_size"]//2)}
+                    time.sleep(0.2)
+                    continue
                 result["batches"].append(batch)
                 result["deleted_records"] += batch["deleted_records"]
                 result["deleted_blocks"] += batch["deleted_blocks"]
@@ -188,9 +199,12 @@ def run_cleanup(config, database, dry_run=False, measure_free=free_bytes):
                 save_state(config["state_path"], {**result, "in_progress": True})
                 if batch["deleted_records"] == 0:
                     break
-                after = database.snapshot()
-                if reached_target(config, after, measure_free(config["data_path"])):
-                    break
+                # The full stored-size scan is relatively expensive. Refresh
+                # it every ten small transactions, and always once at the end.
+                if attempt % 10 == 0 or len(result["batches"]) == 1:
+                    after = database.snapshot()
+                    if reached_target(config, after, measure_free(config["data_path"])):
+                        break
                 if measure_free(config["data_path"]) < 768 * 1024 ** 2:
                     break
                 if time.monotonic()-started > 600:
@@ -198,6 +212,7 @@ def run_cleanup(config, database, dry_run=False, measure_free=free_bytes):
         finally:
             if result["deleted_records"]:
                 database.vacuum()
+        after = database.snapshot()
     free_after = measure_free(config["data_path"])
     result.update({"after": after, "free_after": free_after,
                    "low_filesystem_space": free_after < config["low_free_bytes"],

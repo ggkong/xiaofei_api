@@ -11,6 +11,6 @@
   "low_free_bytes": 3221225472,
   "target_free_bytes": 4294967296,
   "protect_days": 7,
-  "batch_size": 250,
-  "max_batches": 40
+  "batch_size": 25,
+  "max_batches": 200
 }

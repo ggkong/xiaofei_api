@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -51,6 +52,18 @@ class CapacityPolicyTests(unittest.TestCase):
         result = retention.run_cleanup(c, db, dry_run=True, measure_free=lambda _: retention.GIB)
         db.delete_oldest.assert_not_called(); db.vacuum.assert_not_called()
         self.assertEqual(result["deleted_records"], 0)
+
+    def test_busy_transactions_retry_with_smaller_batches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            c = config(); c.update(enabled=True, state_path=directory+"/state.json")
+            db = Mock(); db.config = dict(c)
+            db.snapshot.side_effect = [{"live_bytes": c["trigger_bytes"]+1}, {"live_bytes": c["target_bytes"]}, {"live_bytes": c["target_bytes"]}]
+            db.delete_oldest.side_effect = [RuntimeError("Archive maintenance deferred: database busy"),
+                {"deleted_records": 12, "deleted_blocks": 4}]
+            result = retention.run_cleanup(c, db, measure_free=lambda _: c["target_free_bytes"])
+            self.assertEqual(db.config["batch_size"], 12)
+            self.assertEqual(result["deleted_records"], 12)
+            db.vacuum.assert_called_once()
 
 
 @unittest.skipUnless(os.getenv("ARCHIVE_RETENTION_TEST_DATABASE"), "Dedicated PostgreSQL test database not configured")
@@ -116,6 +129,21 @@ CREATE TRIGGER retention_test_failure BEFORE DELETE ON conversation_archive_bloc
         self.assertEqual(self.db.snapshot()["records"], 5)
         old = self.db.execute("SELECT json_build_object('present',count(*)) FROM conversation_archive_blocks WHERE hash='old-only'")
         self.assertEqual(old["present"], 1)
+
+    def test_slow_transaction_releases_capture_lock_and_rolls_back(self):
+        self.db.execute("""
+CREATE FUNCTION retention_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN PERFORM pg_sleep(2); RETURN OLD; END; $$;
+CREATE TRIGGER retention_test_failure BEFORE DELETE ON conversation_archive_blocks
+ FOR EACH ROW EXECUTE FUNCTION retention_test_fail();
+""")
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "database busy"):
+            self.db.delete_oldest()
+        self.assertLess(time.monotonic()-started, 2.5)
+        self.assertEqual(self.db.snapshot()["records"], 5)
+        lock = self.db.execute("SELECT json_build_object('available',pg_try_advisory_lock(24925001))")
+        self.assertTrue(lock["available"])
 
 
 if __name__ == "__main__":
