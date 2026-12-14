@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Sub2API archive capacity every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+AccuracySec=10s
+Unit=sub2api-archive-retention.service
+
+[Install]
+WantedBy=timers.target

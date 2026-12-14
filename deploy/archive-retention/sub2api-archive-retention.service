@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep space for new Sub2API conversations by pruning oldest archives
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/sub2api-archive-retention.py
+TimeoutStartSec=20min
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sub2api/maintenance/archive-retention /run/lock
+
