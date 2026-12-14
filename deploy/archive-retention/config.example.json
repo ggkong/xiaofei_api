@@ -1,0 +1,16 @@
+{
+  "enabled": false,
+  "container": "sub2api-postgres",
+  "database": "sub2api",
+  "user": "sub2api",
+  "data_path": "/opt/sub2api/postgres_data",
+  "state_path": "/opt/sub2api/maintenance/archive-retention/state.json",
+  "lock_path": "/run/lock/sub2api-archive-retention.lock",
+  "trigger_bytes": 12884901888,
+  "target_bytes": 10737418240,
+  "low_free_bytes": 3221225472,
+  "target_free_bytes": 4294967296,
+  "protect_days": 7,
+  "batch_size": 250,
+  "max_batches": 40
+}
